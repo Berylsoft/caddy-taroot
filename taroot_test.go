@@ -500,6 +500,126 @@ func TestConcurrentAccess(t *testing.T) {
 	wg.Wait()
 }
 
+func TestSubdirOnlyLoadsSelectedData(t *testing.T) {
+	big := string(bytes.Repeat([]byte("x"), 1<<20))
+	entries := []testEntry{
+		// Unselected entries come first on purpose: the tar reader must
+		// discard their bodies correctly before reaching the selected data.
+		{name: "c/index.html", body: big},
+		{name: "b/index.html", body: big},
+		{name: "a/index.html", body: "site a"},
+		{name: "a/assets/x.css", body: "css"},
+	}
+
+	for _, compression := range []string{"plain", "gzip", "zstd"} {
+		t.Run(compression, func(t *testing.T) {
+			// The unselected files (1 MiB each) are larger than max_size.
+			// Loading succeeds only if their data is never materialized.
+			fsys := loadTestFS(t, entries, compression, loadOptions{
+				Subdir:  "a",
+				MaxSize: 64 << 10,
+			})
+
+			if got := readFile(t, fsys, "index.html"); got != "site a" {
+				t.Fatalf("index.html = %q", got)
+			}
+			if got := readFile(t, fsys, "assets/x.css"); got != "css" {
+				t.Fatalf("assets/x.css = %q", got)
+			}
+
+			for _, name := range []string{"b/index.html", "c/index.html"} {
+				if _, err := fs.Stat(fsys, name); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("%s should not be visible, got %v", name, err)
+				}
+			}
+
+			if want := int64(len("site a") + len("css")); fsys.stats.Bytes != want {
+				t.Fatalf("retained bytes = %d, want %d", fsys.stats.Bytes, want)
+			}
+			if fsys.stats.Files != 2 {
+				t.Fatalf("retained files = %d, want 2", fsys.stats.Files)
+			}
+			if fsys.stats.Ignored != 2 {
+				t.Fatalf("ignored entries = %d, want 2", fsys.stats.Ignored)
+			}
+			if fsys.stats.Dirs != 1 {
+				t.Fatalf("directories = %d, want 1 (assets)", fsys.stats.Dirs)
+			}
+
+			rootEntries, err := fs.ReadDir(fsys, ".")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rootEntries) != 2 || rootEntries[0].Name() != "assets" || rootEntries[1].Name() != "index.html" {
+				t.Fatalf("root entries = %v", rootEntries)
+			}
+		})
+	}
+}
+
+func TestSubdirLinksOutsideAreSkipped(t *testing.T) {
+	entries := []testEntry{
+		{name: "site/index.html", body: "index"},
+		{name: "site/rel.txt", typ: tar.TypeSymlink, link: "index.html"},
+		{name: "site/abs.txt", typ: tar.TypeSymlink, link: "/site/index.html"},
+		{name: "site/hard.txt", typ: tar.TypeLink, link: "site/index.html"},
+		{name: "site/link.txt", typ: tar.TypeSymlink, link: "../shared.txt"},
+		{name: "shared.txt", body: "shared"},
+	}
+	fsys := loadTestFS(t, entries, "plain", loadOptions{Subdir: "site"})
+
+	for _, name := range []string{"index.html", "rel.txt", "abs.txt", "hard.txt"} {
+		if got := readFile(t, fsys, name); got != "index" {
+			t.Fatalf("%s = %q", name, got)
+		}
+	}
+	if _, err := fs.Stat(fsys, "link.txt"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("link leaving the subdir should be skipped, got %v", err)
+	}
+	if _, err := fs.Stat(fsys, "shared.txt"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("outside file should not be visible, got %v", err)
+	}
+	if fsys.stats.Ignored != 1 {
+		t.Fatalf("ignored entries = %d, want 1", fsys.stats.Ignored)
+	}
+	if fsys.stats.Skipped != 1 {
+		t.Fatalf("skipped entries = %d, want 1", fsys.stats.Skipped)
+	}
+}
+
+func TestSubdirEmptyDirectory(t *testing.T) {
+	entries := []testEntry{
+		{name: "empty/", typ: tar.TypeDir},
+		{name: "other/x.txt", body: "x"},
+	}
+	fsys := loadTestFS(t, entries, "plain", loadOptions{Subdir: "empty"})
+
+	if _, err := fs.Stat(fsys, "."); err != nil {
+		t.Fatalf("stat root: %v", err)
+	}
+	rootEntries, err := fs.ReadDir(fsys, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rootEntries) != 0 {
+		t.Fatalf("root entries = %v", rootEntries)
+	}
+	if fsys.stats.Ignored != 1 {
+		t.Fatalf("ignored entries = %d, want 1", fsys.stats.Ignored)
+	}
+	if fsys.stats.Dirs != 0 {
+		t.Fatalf("directories = %d, want 0", fsys.stats.Dirs)
+	}
+}
+
+func TestSubdirMustBeDirectory(t *testing.T) {
+	entries := []testEntry{{name: "site", body: "not a directory"}}
+	tarPath := writeArchive(t, buildTar(t, entries), "plain")
+	if _, err := loadArchive(tarPath, loadOptions{Subdir: "site"}, zap.NewNop()); err == nil {
+		t.Fatal("expected subdir to fail when it is a regular file")
+	}
+}
+
 func TestParseSize(t *testing.T) {
 	tests := map[string]int64{
 		"0":       0,

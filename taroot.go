@@ -1,9 +1,9 @@
 // Package taroot implements a Caddy file system module (caddy.fs.taroot)
 // that serves the contents of a tar archive as the root of a file server.
 //
-// The archive is read once when the Caddy configuration is provisioned and
-// kept in memory. Serving a request therefore never touches the host file
-// system except for the initial read of the archive itself, which makes it
+// The archive is read once per file-system entry when the Caddy configuration
+// is provisioned. Only the selected subtree is retained in memory; request
+// handling therefore never touches the host file system, which makes it
 // possible to deploy a complete static site as a single tarball.
 package taroot
 
@@ -54,17 +54,23 @@ type TarRoot struct {
 
 	// Subdir is an optional directory inside the archive to use as the root
 	// of the file system. This is useful for archives that contain a single
-	// top-level directory, such as those produced by GitHub.
+	// top-level directory, such as those produced by GitHub, or one archive
+	// that contains several independent sites.
 	//
-	// It must be a relative path inside the archive. Symlinks are resolved
-	// when the archive is loaded, so a subdir is a view, not a security
-	// boundary: links that resolve elsewhere in the archive may still expose
-	// that content underneath the selected subdir.
+	// Only entries inside Subdir are materialized in memory; entries outside
+	// it are skipped. gzip and zstd are stream formats, so the archive is
+	// still read sequentially to find the selected entries, but data for
+	// unselected entries is not retained.
+	//
+	// It must be a relative path inside the archive. Because only the selected
+	// subtree is loaded, symlinks and hardlinks that point outside Subdir are
+	// skipped.
 	Subdir string `json:"subdir,omitempty"`
 
-	// MaxSize is the maximum total uncompressed size of all regular files in
-	// the archive, in bytes. Archives larger than this are rejected while
-	// loading. It guards against decompression bombs.
+	// MaxSize is the maximum total uncompressed size of the regular files
+	// that are retained in memory, in bytes. Entries outside Subdir are not
+	// counted because they are not materialized. Retained data larger than
+	// this is rejected while loading. It guards against decompression bombs.
 	//
 	// Default: 268435456 (256 MiB)
 	MaxSize int64 `json:"max_size,omitempty"`
@@ -131,6 +137,7 @@ func (t *TarRoot) Provision(ctx caddy.Context) error {
 		zap.Int("directories", fsys.stats.Dirs),
 		zap.Int("links", fsys.stats.Links),
 		zap.Int("skipped_entries", fsys.stats.Skipped),
+		zap.Int("ignored_entries", fsys.stats.Ignored),
 		zap.Int64("uncompressed_bytes", fsys.stats.Bytes),
 		zap.String("subdir", t.Subdir),
 		zap.Duration("duration", time.Since(start)),

@@ -47,6 +47,7 @@ type archiveStats struct {
 	Dirs    int
 	Links   int
 	Skipped int
+	Ignored int
 	Bytes   int64
 }
 
@@ -107,7 +108,7 @@ func loadArchive(filename string, opts loadOptions, logger *zap.Logger) (*archiv
 	}
 	defer closeReader()
 
-	entries, stats, err := readTar(reader, opts)
+	entries, stats, err := readTar(reader, opts, subdir)
 	if err != nil {
 		return nil, err
 	}
@@ -121,17 +122,16 @@ func loadArchive(filename string, opts loadOptions, logger *zap.Logger) (*archiv
 	if err != nil {
 		return nil, err
 	}
-	stats.Dirs = tree.countDirs()
-	tree.stats = stats
 
 	if subdir != "" {
 		tree, err = tree.subtree(subdir)
 		if err != nil {
 			return nil, err
 		}
-		tree.stats = stats
 	}
 
+	stats.Dirs = tree.countDirs()
+	tree.stats = stats
 	return tree, nil
 }
 
@@ -179,8 +179,9 @@ func decompressor(br *bufio.Reader, maxSize int64) (io.Reader, func(), string, e
 
 // readTar consumes the tar stream and returns the raw entries keyed by their
 // cleaned, archive-relative path. Unsafe paths are skipped (and counted);
+// entries outside subdir are ignored without retaining their contents;
 // resource limits are fatal.
-func readTar(r io.Reader, opts loadOptions) (map[string]*rawEntry, archiveStats, error) {
+func readTar(r io.Reader, opts loadOptions, subdir string) (map[string]*rawEntry, archiveStats, error) {
 	entries := make(map[string]*rawEntry)
 	var stats archiveStats
 	var total int64
@@ -204,6 +205,10 @@ func readTar(r io.Reader, opts loadOptions) (map[string]*rawEntry, archiveStats,
 		name, ok := sanitizeEntryName(hdr.Name)
 		if !ok {
 			stats.Skipped++
+			continue
+		}
+		if !underSubdir(name, subdir) {
+			stats.Ignored++
 			continue
 		}
 
@@ -261,6 +266,15 @@ func readTar(r io.Reader, opts loadOptions) (map[string]*rawEntry, archiveStats,
 // sanitizeEntryName turns a tar header name into a valid fs.FS path. It
 // returns false for anything that could escape the archive root, is not a
 // valid fs path, or is impossibly long.
+// underSubdir reports whether name is the selected subdirectory itself or
+// lies below it. An empty subdir selects the whole archive.
+func underSubdir(name, subdir string) bool {
+	if subdir == "" {
+		return true
+	}
+	return name == subdir || strings.HasPrefix(name, subdir+"/")
+}
+
 func sanitizeEntryName(name string) (string, bool) {
 	if name == "" || strings.ContainsRune(name, '\x00') {
 		return "", false

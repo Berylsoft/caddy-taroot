@@ -16,7 +16,8 @@ system — is the wwwroot.
 - Skips path traversal and absolute archive names, resolves file symlinks and
   hardlinks inside the archive, and bounds decompression with configurable
   limits.
-- Optional `subdir` selects a directory inside the archive as the root.
+- Optional `subdir` selects a directory inside the archive as the root and
+  materializes only that subtree.
 
 ## Requirements
 
@@ -85,6 +86,11 @@ Use `subdir` instead of `root`:
 }
 ```
 
+With `subdir`, only entries under that directory are loaded into memory;
+everything else is skipped. gzip and zstd are streaming formats, so the archive
+is still read through to find the selected entries, but skipped payloads are not
+retained. This is what lets one archive contain several independent sites.
+
 ### Options
 
 These are the module's options, written after the module name inside the
@@ -93,8 +99,8 @@ These are the module's options, written after the module name inside the
 ```caddyfile
 taroot <archive> {
     archive   <path>     # alternative to the positional argument
-    subdir    <path>     # directory inside the archive, default: root
-    max_size  <size>     # max total uncompressed bytes, default: 256MiB
+    subdir    <path>     # directory inside the archive, default: root; only it is loaded
+    max_size  <size>     # max uncompressed bytes retained, default: 256MiB
     max_files <count>    # max archive entries, default: 100000
 }
 ```
@@ -152,46 +158,61 @@ The single-site Caddyfile from [Usage](#usage) adapts to the
 }
 ```
 
-### Serving multiple sites from different archives
+### Serving multiple sites from one or more archives
 
-Every `filesystem` option registers an independent, named file system. Add one
-entry per archive and reference it from the matching site:
+Every `filesystem` option registers an independent, named file system, and
+`subdir` decides which part of an archive it exposes. A single archive can
+therefore hold several independent sites:
+
+```caddyfile
+{
+    # www.tar.gz contains a/, b/ and c/
+    filesystem site-a taroot /srv/www.tar.gz {
+        subdir a
+        max_size 64MiB
+    }
+    filesystem site-b taroot /srv/www.tar.gz {
+        subdir b
+        max_size 64MiB
+    }
+}
+
+a.example.com {
+    fs site-a
+    file_server
+}
+
+b.example.com {
+    fs site-b
+    file_server
+}
+```
+
+Only `a/` and `b/` are materialized. The payload of `c/` is never retained in
+memory because no `filesystem` entry selects it. gzip and zstd are stream
+formats, so each entry still reads through the archive to skip the data it does
+not want; splitting the archive is the way to avoid that startup I/O.
+
+Within each site, paths are relative to the selected subdirectory: `/index.html`
+maps to `a/index.html` for `site-a`.
+
+Options such as `subdir`, `max_size` and `max_files` belong to the
+`filesystem` entry, so each site can have its own limits. Names are arbitrary
+and must be unique within the configuration.
+
+Separate archives work the same way; give each entry a different path:
 
 ```caddyfile
 {
     filesystem docs taroot /srv/docs.tar.gz
     filesystem blog taroot /srv/blog.tar.zst {
         subdir dist
-        max_size 512MiB
-    }
-    filesystem shop taroot /srv/shop.tar.gz
-}
-
-docs.example.com {
-    fs docs
-    file_server
-}
-
-blog.example.com {
-    file_server {
-        fs blog
-    }
-}
-
-shop.example.com {
-    fs shop
-    file_server {
-        browse
     }
 }
 ```
 
-Options such as `subdir`, `max_size` and `max_files` belong to the
-`filesystem` entry, so each archive can have its own limits. The names are
-arbitrary and must be unique within the configuration. Each archive is loaded
-once when the configuration is provisioned and kept in memory. To share one
-archive between several sites, register it once and use the same name
-everywhere:
+To share one archive between several sites, register it once and reference the
+same name everywhere:
 
 ```caddyfile
 {
@@ -209,20 +230,19 @@ static.example.com {
 }
 ```
 
-Adding a site only requires one more `filesystem` entry and one `fs` reference;
-nothing is extracted to disk, and no per-site `root` is needed. Each site's root
-is the archive registered under its `fs` name.
-
-With JSON configuration, add one object per archive to the `filesystems` array
-and set each site's `file_server.fs` to the corresponding name.
+With JSON configuration, add one object per `filesystem` entry to the
+`filesystems` array and set each site's `file_server.fs` to the corresponding
+name.
 
 ## Behaviour
 
 ### Loading
 
-The archive is read once, when the configuration is provisioned. A log line
-reports its format, file count, uncompressed size and load time. Pointing Caddy
-at a new archive requires a restart or a forced configuration reload:
+Each `filesystem` entry reads its archive once, when the configuration is
+provisioned. A log line reports the format, retained file count, uncompressed
+size, load time, and the number of skipped and ignored entries. Entries outside
+a configured `subdir` are counted as ignored. Pointing Caddy at a new archive
+requires a restart or a forced configuration reload:
 
 ```sh
 caddy reload --config /etc/caddy/Caddyfile --force
@@ -251,11 +271,12 @@ identical.
 - Symlinks and hardlinks that would escape the archive root, point at a
   directory, are broken, or form a cycle are skipped with a warning. Absolute
   symlink targets are interpreted relative to the archive root.
-- `max_size` and `max_files` bound decompression bombs. Exceeding a limit is a
-  fatal configuration error, not a partial load.
-- `subdir` is a view, not a security boundary: a symlink under the selected
-  subdirectory that resolves to another file in the same archive is still
-  served.
+- `max_size` and `max_files` bound retained memory and the number of archive
+  entries. Exceeding a limit is a fatal configuration error, not a partial
+  load.
+- With `subdir`, only the selected subtree is loaded. Symlinks and hardlinks
+  that resolve outside it are skipped because their target data is not
+  available.
 
 The archive is trusted input in the same sense as a document root. The limits
 protect against accidentally or maliciously oversized archives; they are not a
@@ -264,7 +285,12 @@ sandbox for untrusted content beyond the path checks above.
 ## Limitations
 
 - Only plain tar, gzip and zstd are supported. `.tar.bz2` and `.tar.xz` are not.
-- The whole uncompressed site is held in RAM.
+- The selected uncompressed content is held in RAM; with `subdir`, data outside
+  it is not retained.
+- gzip and zstd are not seekable. With `subdir`, the archive is still read
+  through once per `filesystem` entry so unselected entries can be skipped.
+- Registering the same archive under several names reads and decompresses it
+  once per registration.
 - Symlinks to directories are skipped.
 - The archive is not watched for changes; reload Caddy to pick up a new file.
 - The `root` and `hide` mechanisms of `file_server` are path-based and can be

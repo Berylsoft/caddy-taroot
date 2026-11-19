@@ -8,7 +8,7 @@
 - 按魔数（magic bytes）自动识别普通 tar、gzip 和 zstd，与文件扩展名无关。
 - 与标准 `file_server` 集成：`index`、`browse`、`hide`、`precompressed`、字节范围（Range）、`ETag`、`Last-Modified` 和条件请求都可正常工作。
 - 跳过路径穿越和绝对路径条目，解析归档内的文件符号链接/硬链接，并通过可配置的限制防御解压炸弹。
-- 可选的 `subdir` 用于把归档内的某个目录作为根。
+- 可选的 `subdir` 用于把归档内的某个目录作为根，并且只会把该子树加载到内存。
 
 ## 环境要求
 
@@ -68,6 +68,8 @@ example.com {
 }
 ```
 
+设置 `subdir` 后，只有该目录下的条目会被加载到内存，其余条目会被跳过。由于 gzip 和 zstd 是流式格式，仍需要顺序读取归档来定位选中的条目，但被跳过条目的数据不会被保留。这样同一个归档就可以包含多个独立站点。
+
 ### 模块选项
 
 以下选项写在全局 `filesystem` 选项中模块名的后面：
@@ -75,8 +77,8 @@ example.com {
 ```caddyfile
 taroot <archive> {
     archive   <path>     # 位置参数的替代写法
-    subdir    <path>     # 归档内的目录，默认为归档根
-    max_size  <size>     # 解压后总字节数上限，默认 256MiB
+    subdir    <path>     # 归档内的目录，默认为归档根；只加载该子树
+    max_size  <size>     # 保留在内存中的解压字节数上限，默认 256MiB
     max_files <count>    # 归档条目数上限，默认 100000
 }
 ```
@@ -132,40 +134,52 @@ taroot /srv/www.tar.zst {
 }
 ```
 
-### 为多个站点使用不同的 tar 包
+### 为多个站点提供内容（同一归档或不同归档）
 
-每个 `filesystem` 选项都会注册一个独立的、具名的文件系统。为每个 tar 包添加一条配置，并在对应站点中引用它的名字：
+每个 `filesystem` 选项都会注册一个独立的、具名的文件系统，而 `subdir` 决定它暴露归档的哪一部分。因此同一个归档可以装下多个独立站点：
+
+```caddyfile
+{
+    # www.tar.gz 中包含 a/、b/、c/
+    filesystem site-a taroot /srv/www.tar.gz {
+        subdir a
+        max_size 64MiB
+    }
+    filesystem site-b taroot /srv/www.tar.gz {
+        subdir b
+        max_size 64MiB
+    }
+}
+
+a.example.com {
+    fs site-a
+    file_server
+}
+
+b.example.com {
+    fs site-b
+    file_server
+}
+```
+
+只有 `a/` 和 `b/` 会被加载到内存；由于没有任何 `filesystem` 条目选择 `c/`，它的文件内容不会被保留。gzip 和 zstd 是流式格式，所以每个条目仍会顺序读完归档以跳过不需要的数据；如果在意这部分启动 I/O，可以拆成多个归档。
+
+站点内的路径相对于选中的子目录：对 `site-a` 来说，`/index.html` 对应 `a/index.html`。
+
+`subdir`、`max_size`、`max_files` 等选项属于对应的 `filesystem` 条目，因此每个站点可以使用不同的限制。名字可以任意取，但在同一份配置内应保持唯一。
+
+不同归档也一样，只需给每个条目不同的路径：
 
 ```caddyfile
 {
     filesystem docs taroot /srv/docs.tar.gz
     filesystem blog taroot /srv/blog.tar.zst {
         subdir dist
-        max_size 512MiB
-    }
-    filesystem shop taroot /srv/shop.tar.gz
-}
-
-docs.example.com {
-    fs docs
-    file_server
-}
-
-blog.example.com {
-    file_server {
-        fs blog
-    }
-}
-
-shop.example.com {
-    fs shop
-    file_server {
-        browse
     }
 }
 ```
 
-`subdir`、`max_size`、`max_files` 等选项属于对应的 `filesystem` 条目，因此每个归档都可以使用不同的限制。名字可以任意取，但在同一份配置内应保持唯一。每个归档都会在配置生效时加载一次并常驻内存。如果多个站点要共用同一个归档，只需注册一次，然后让所有站点引用同一个名字：
+多个站点共用同一个归档时，注册一次并让所有站点引用同一个名字：
 
 ```caddyfile
 {
@@ -183,15 +197,13 @@ static.example.com {
 }
 ```
 
-增加站点只需要再写一条 `filesystem` 和一处 `fs` 引用；不会向磁盘解压任何文件，也不需要给每个站点配置 `root`。每个站点的根目录就是其 `fs` 名字对应的归档。
-
-使用 JSON 配置时，在 `filesystems` 数组中为每个归档添加一个对象，并把各站点 `file_server` 的 `fs` 设为对应的名字。
+使用 JSON 配置时，在 `filesystems` 数组中为每个 `filesystem` 条目添加一个对象，并把各站点 `file_server` 的 `fs` 设为对应的名字。
 
 ## 行为
 
 ### 加载
 
-归档只在配置生效（provision）时读取一次。日志会记录格式、文件数、解压后大小和加载耗时。要让 Caddy 使用新的归档，需要重启或强制重载配置：
+每个 `filesystem` 条目会在配置生效（provision）时读取一次归档。日志会记录格式、保留的文件数、解压后大小、加载耗时，以及跳过/忽略的条目数；被 `subdir` 排除的条目计入 `ignored_entries`。要让 Caddy 使用新的归档，需要重启或强制重载配置：
 
 ```sh
 caddy reload --config /etc/caddy/Caddyfile --force
@@ -212,15 +224,17 @@ caddy reload --config /etc/caddy/Caddyfile --force
 
 - 包含 `..` 的路径、绝对路径和含 NUL 字节的条目会被跳过。
 - 会逃出归档根、指向目录、目标不存在或形成循环的符号链接/硬链接会被跳过并记录告警。绝对符号链接目标按归档根解释。
-- `max_size` 和 `max_files` 用于限制解压炸弹。超过限制属于致命配置错误，不会部分加载。
-- `subdir` 只是一个视图，不是安全边界：被选中的子目录下如果有符号链接解析到同一归档中的其他文件，该文件仍会被提供。
+- `max_size` 和 `max_files` 用于限制保留在内存中的数据量和归档条目数。超过限制属于致命配置错误，不会部分加载。
+- 设置 `subdir` 后只会加载选中的子树。解析到该子树之外的符号链接/硬链接会因为目标数据未加载而被跳过。
 
 归档的可信程度等同于站点根目录。这些限制用于防御意外或恶意构造的超大归档；除上述路径检查外，它们并不是针对不可信内容的沙箱。
 
 ## 限制
 
 - 仅支持普通 tar、gzip 和 zstd；不支持 `.tar.bz2` 和 `.tar.xz`。
-- 解压后的整个站点都保存在内存中。
+- 被选中的解压内容保存在内存中；使用 `subdir` 时，子树之外的数据不会被保留。
+- gzip 和 zstd 不支持随机访问；使用 `subdir` 时，每个 `filesystem` 条目仍会顺序读完归档，以跳过未选中的数据。
+- 同一个归档以多个名字注册时，会按注册次数重复读取和解压。
 - 指向目录的符号链接会被跳过。
 - 不会监听归档文件的变化；更新归档后需要重载 Caddy。
 - `file_server` 的 `root` 和 `hide` 是基于路径的，与自定义文件系统一起使用时容易混淆；建议 `hide` 模式不要使用宿主机绝对路径。
