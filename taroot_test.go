@@ -9,13 +9,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/klauspost/compress/zstd"
-	"go.uber.org/zap"
 )
 
 var testModTime = time.Unix(1700000000, 0).UTC()
@@ -120,7 +120,7 @@ func writeArchive(t *testing.T, data []byte, compression string) string {
 func loadTestFS(t *testing.T, entries []testEntry, compression string, opts loadOptions) *archiveFS {
 	t.Helper()
 	tarPath := writeArchive(t, buildTar(t, entries), compression)
-	fsys, err := loadArchive(tarPath, opts, zap.NewNop())
+	fsys, err := loadArchive(tarPath, opts)
 	if err != nil {
 		t.Fatalf("loading archive: %v", err)
 	}
@@ -291,7 +291,7 @@ func TestLimits(t *testing.T) {
 
 	t.Run("max size", func(t *testing.T) {
 		tarPath := writeArchive(t, buildTar(t, entries), "plain")
-		_, err := loadArchive(tarPath, loadOptions{MaxSize: 150}, zap.NewNop())
+		_, err := loadArchive(tarPath, loadOptions{MaxSize: 150})
 		if err == nil {
 			t.Fatal("expected an error for max_size")
 		}
@@ -299,14 +299,14 @@ func TestLimits(t *testing.T) {
 
 	t.Run("max size exact", func(t *testing.T) {
 		tarPath := writeArchive(t, buildTar(t, entries), "plain")
-		if _, err := loadArchive(tarPath, loadOptions{MaxSize: 200}, zap.NewNop()); err != nil {
+		if _, err := loadArchive(tarPath, loadOptions{MaxSize: 200}); err != nil {
 			t.Fatalf("exact size should be accepted: %v", err)
 		}
 	})
 
 	t.Run("max files", func(t *testing.T) {
 		tarPath := writeArchive(t, buildTar(t, entries), "plain")
-		_, err := loadArchive(tarPath, loadOptions{MaxFiles: 1}, zap.NewNop())
+		_, err := loadArchive(tarPath, loadOptions{MaxFiles: 1})
 		if err == nil {
 			t.Fatal("expected an error for max_files")
 		}
@@ -344,43 +344,39 @@ func TestSubdir(t *testing.T) {
 
 	for _, subdir := range []string{"missing", "site/index.html", "../site"} {
 		tarPath := writeArchive(t, buildTar(t, entries), "plain")
-		if _, err := loadArchive(tarPath, loadOptions{Subdir: subdir}, zap.NewNop()); err == nil {
+		if _, err := loadArchive(tarPath, loadOptions{Subdir: subdir}); err == nil {
 			t.Fatalf("subdir %q should fail", subdir)
 		}
 	}
 }
 
-func TestLinks(t *testing.T) {
-	entries := []testEntry{
-		{name: "target.txt", body: "target data"},
-		{name: "link.txt", typ: tar.TypeSymlink, link: "target.txt"},
-		{name: "link2.txt", typ: tar.TypeSymlink, link: "link.txt"},
-		{name: "hard.txt", typ: tar.TypeLink, link: "target.txt"},
-		{name: "sub/rel.txt", typ: tar.TypeSymlink, link: "../target.txt"},
-		{name: "abs.txt", typ: tar.TypeSymlink, link: "/target.txt"},
-		{name: "escape.txt", typ: tar.TypeSymlink, link: "../../etc/passwd"},
-		{name: "dirlink", typ: tar.TypeSymlink, link: "sub"},
-		{name: "broken.txt", typ: tar.TypeSymlink, link: "missing.txt"},
-		{name: "hardescape.txt", typ: tar.TypeLink, link: "../target.txt"},
-		{name: "cycle1", typ: tar.TypeSymlink, link: "cycle2"},
-		{name: "cycle2", typ: tar.TypeSymlink, link: "cycle1"},
+func TestLinksAreRejected(t *testing.T) {
+	tests := []struct {
+		name string
+		typ  byte
+		want string
+	}{
+		{"symlink", tar.TypeSymlink, "a symbolic link"},
+		{"hardlink", tar.TypeLink, "a hard link"},
 	}
-	fsys := loadTestFS(t, entries, "plain", loadOptions{})
-
-	for _, name := range []string{"link.txt", "link2.txt", "hard.txt", "sub/rel.txt", "abs.txt"} {
-		if got := readFile(t, fsys, name); got != "target data" {
-			t.Fatalf("%s = %q", name, got)
-		}
-	}
-
-	for _, name := range []string{"escape.txt", "dirlink", "broken.txt", "hardescape.txt", "cycle1", "cycle2"} {
-		if _, err := fs.Stat(fsys, name); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("%s should have been skipped, got %v", name, err)
-		}
-	}
-
-	if fsys.stats.Skipped != 6 {
-		t.Fatalf("skipped = %d, want 6", fsys.stats.Skipped)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := []testEntry{
+				{name: "index.html", body: "ok"},
+				{name: "link", typ: tc.typ, link: "index.html"},
+			}
+			tarPath := writeArchive(t, buildTar(t, entries), "plain")
+			_, err := loadArchive(tarPath, loadOptions{})
+			if err == nil {
+				t.Fatal("expected the archive to be rejected")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not mention %q", err, tc.want)
+			}
+			if !strings.Contains(err.Error(), "only regular files and directories are allowed") {
+				t.Fatalf("error %q does not explain the policy", err)
+			}
+		})
 	}
 }
 
@@ -390,7 +386,7 @@ func TestFileDirectoryConflict(t *testing.T) {
 		{name: "a/b", body: "child"},
 	}
 	tarPath := writeArchive(t, buildTar(t, entries), "plain")
-	if _, err := loadArchive(tarPath, loadOptions{}, zap.NewNop()); err == nil {
+	if _, err := loadArchive(tarPath, loadOptions{}); err == nil {
 		t.Fatal("expected a file/directory conflict error")
 	}
 }
@@ -557,33 +553,72 @@ func TestSubdirOnlyLoadsSelectedData(t *testing.T) {
 	}
 }
 
-func TestSubdirLinksOutsideAreSkipped(t *testing.T) {
+func TestLinksOutsideSubdirAreRejected(t *testing.T) {
 	entries := []testEntry{
-		{name: "site/index.html", body: "index"},
-		{name: "site/rel.txt", typ: tar.TypeSymlink, link: "index.html"},
-		{name: "site/abs.txt", typ: tar.TypeSymlink, link: "/site/index.html"},
-		{name: "site/hard.txt", typ: tar.TypeLink, link: "site/index.html"},
-		{name: "site/link.txt", typ: tar.TypeSymlink, link: "../shared.txt"},
-		{name: "shared.txt", body: "shared"},
+		{name: "site/index.html", body: "ok"},
+		{name: "other/link", typ: tar.TypeSymlink, link: "../site/index.html"},
 	}
-	fsys := loadTestFS(t, entries, "plain", loadOptions{Subdir: "site"})
+	tarPath := writeArchive(t, buildTar(t, entries), "plain")
+	_, err := loadArchive(tarPath, loadOptions{Subdir: "site"})
+	if err == nil {
+		t.Fatal("expected a link outside the subdir to reject the whole archive")
+	}
+	if !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("error %q does not mention the symbolic link", err)
+	}
+}
 
-	for _, name := range []string{"index.html", "rel.txt", "abs.txt", "hard.txt"} {
-		if got := readFile(t, fsys, name); got != "index" {
-			t.Fatalf("%s = %q", name, got)
-		}
+func TestSpecialEntriesAreRejected(t *testing.T) {
+	entries := []testEntry{
+		{name: "index.html", body: "ok"},
+		{name: "fifo", typ: tar.TypeFifo},
 	}
-	if _, err := fs.Stat(fsys, "link.txt"); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("link leaving the subdir should be skipped, got %v", err)
+	tarPath := writeArchive(t, buildTar(t, entries), "plain")
+	_, err := loadArchive(tarPath, loadOptions{})
+	if err == nil {
+		t.Fatal("expected a FIFO entry to reject the archive")
 	}
-	if _, err := fs.Stat(fsys, "shared.txt"); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("outside file should not be visible, got %v", err)
+	if !strings.Contains(err.Error(), "FIFO") {
+		t.Fatalf("error %q does not mention the FIFO", err)
 	}
-	if fsys.stats.Ignored != 1 {
-		t.Fatalf("ignored entries = %d, want 1", fsys.stats.Ignored)
+}
+
+func TestPAXGlobalHeaderAllowed(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	err := tw.WriteHeader(&tar.Header{
+		Name:       "pax_global_header",
+		Typeflag:   tar.TypeXGlobalHeader,
+		Format:     tar.FormatPAX,
+		PAXRecords: map[string]string{"comment": "metadata"},
+	})
+	if err != nil {
+		t.Fatalf("writing PAX global header: %v", err)
 	}
-	if fsys.stats.Skipped != 1 {
-		t.Fatalf("skipped entries = %d, want 1", fsys.stats.Skipped)
+	err = tw.WriteHeader(&tar.Header{
+		Name:     "index.html",
+		Typeflag: tar.TypeReg,
+		Mode:     0o644,
+		Size:     int64(len("ok")),
+		ModTime:  testModTime,
+	})
+	if err != nil {
+		t.Fatalf("writing regular header: %v", err)
+	}
+	if _, err := tw.Write([]byte("ok")); err != nil {
+		t.Fatalf("writing regular body: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	tarPath := writeArchive(t, buf.Bytes(), "plain")
+	fsys, err := loadArchive(tarPath, loadOptions{})
+	if err != nil {
+		t.Fatalf("PAX global metadata should not reject the archive: %v", err)
+	}
+	if got := readFile(t, fsys, "index.html"); got != "ok" {
+		t.Fatalf("index.html = %q", got)
 	}
 }
 
@@ -615,7 +650,7 @@ func TestSubdirEmptyDirectory(t *testing.T) {
 func TestSubdirMustBeDirectory(t *testing.T) {
 	entries := []testEntry{{name: "site", body: "not a directory"}}
 	tarPath := writeArchive(t, buildTar(t, entries), "plain")
-	if _, err := loadArchive(tarPath, loadOptions{Subdir: "site"}, zap.NewNop()); err == nil {
+	if _, err := loadArchive(tarPath, loadOptions{Subdir: "site"}); err == nil {
 		t.Fatal("expected subdir to fail when it is a regular file")
 	}
 }

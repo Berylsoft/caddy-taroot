@@ -2,8 +2,6 @@ module github.com/Berylsoft/caddy-taroot
 
 go 1.26.0
 
-license "MPL-2.0"
-
 require (
 	github.com/caddyserver/caddy/v2 v2.11.9
 	github.com/klauspost/compress v1.20.1

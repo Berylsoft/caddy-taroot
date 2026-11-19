@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
-	"go.uber.org/zap"
 )
 
 const (
@@ -26,10 +25,6 @@ const (
 
 	// defaultMaxFiles is the default limit on the number of archive entries.
 	defaultMaxFiles = 100_000
-
-	// maxLinkHops bounds symlink chain resolution, similar to the kernel's
-	// ELOOP limit.
-	maxLinkHops = 40
 
 	// maxPathLen is a sanity limit for entry names inside the archive.
 	maxPathLen = 4096
@@ -45,7 +40,6 @@ type archiveStats struct {
 	Kind    string
 	Files   int
 	Dirs    int
-	Links   int
 	Skipped int
 	Ignored int
 	Bytes   int64
@@ -54,7 +48,6 @@ type archiveStats struct {
 // rawEntry is one entry read from the tar stream before the tree is built.
 type rawEntry struct {
 	typ     byte
-	link    string
 	data    []byte
 	modTime time.Time
 	mode    fs.FileMode
@@ -62,10 +55,7 @@ type rawEntry struct {
 
 // loadArchive reads filename, decompresses it if necessary, verifies and
 // indexes every entry, and returns an immutable in-memory file system.
-func loadArchive(filename string, opts loadOptions, logger *zap.Logger) (*archiveFS, error) {
-	if logger == nil {
-		logger = zap.NewNop()
-	}
+func loadArchive(filename string, opts loadOptions) (*archiveFS, error) {
 	if opts.MaxSize < 0 {
 		return nil, errors.New("max_size cannot be negative")
 	}
@@ -113,10 +103,6 @@ func loadArchive(filename string, opts loadOptions, logger *zap.Logger) (*archiv
 		return nil, err
 	}
 	stats.Kind = kind
-
-	if err := resolveLinks(entries, &stats, logger); err != nil {
-		return nil, err
-	}
 
 	tree, err := buildTree(entries, fileInfo.ModTime())
 	if err != nil {
@@ -179,8 +165,8 @@ func decompressor(br *bufio.Reader, maxSize int64) (io.Reader, func(), string, e
 
 // readTar consumes the tar stream and returns the raw entries keyed by their
 // cleaned, archive-relative path. Unsafe paths are skipped (and counted);
-// entries outside subdir are ignored without retaining their contents;
-// resource limits are fatal.
+// entries outside subdir are ignored without retaining their contents.
+// Unsupported entry types and resource limit violations are fatal.
 func readTar(r io.Reader, opts loadOptions, subdir string) (map[string]*rawEntry, archiveStats, error) {
 	entries := make(map[string]*rawEntry)
 	var stats archiveStats
@@ -202,6 +188,19 @@ func readTar(r io.Reader, opts loadOptions, subdir string) (map[string]*rawEntry
 			return nil, stats, fmt.Errorf("archive contains more than %d entries (max_files)", opts.MaxFiles)
 		}
 
+		// Only regular files and directories are allowed. Validate this before
+		// the subdir filter so that a link anywhere in the archive rejects the
+		// whole configuration, even if it is outside the selected subtree.
+		switch hdr.Typeflag {
+		case tar.TypeXGlobalHeader:
+			// PAX global metadata, not a file system entry.
+			continue
+		case tar.TypeDir, tar.TypeReg, tar.TypeRegA:
+			// allowed
+		default:
+			return nil, stats, fmt.Errorf("archive entry %q is %s; only regular files and directories are allowed", hdr.Name, entryTypeDescription(hdr.Typeflag))
+		}
+
 		name, ok := sanitizeEntryName(hdr.Name)
 		if !ok {
 			stats.Skipped++
@@ -212,69 +211,65 @@ func readTar(r io.Reader, opts loadOptions, subdir string) (map[string]*rawEntry
 			continue
 		}
 
-		switch hdr.Typeflag {
-		case tar.TypeDir:
+		if hdr.Typeflag == tar.TypeDir {
 			entries[name] = &rawEntry{
 				typ:     tar.TypeDir,
 				modTime: hdr.ModTime,
 				mode:    entryMode(hdr, true),
 			}
-
-		case tar.TypeReg, tar.TypeRegA:
-			if hdr.Size < 0 {
-				return nil, stats, fmt.Errorf("archive entry %q has a negative size", name)
-			}
-			if hdr.Size > opts.MaxSize-total {
-				return nil, stats, fmt.Errorf("archive exceeds the maximum uncompressed size of %d bytes (max_size)", opts.MaxSize)
-			}
-			if hdr.Size > int64(maxInt()) {
-				return nil, stats, fmt.Errorf("archive entry %q is too large to load", name)
-			}
-			total += hdr.Size
-			data := make([]byte, int(hdr.Size))
-			if _, err := io.ReadFull(tr, data); err != nil {
-				return nil, stats, fmt.Errorf("reading archive entry %q: %w", name, err)
-			}
-			entries[name] = &rawEntry{
-				typ:     tar.TypeReg,
-				data:    data,
-				modTime: hdr.ModTime,
-				mode:    entryMode(hdr, false),
-			}
-			stats.Files++
-			stats.Bytes += hdr.Size
-
-		case tar.TypeSymlink, tar.TypeLink:
-			entries[name] = &rawEntry{
-				typ:     hdr.Typeflag,
-				link:    hdr.Linkname,
-				modTime: hdr.ModTime,
-				mode:    entryMode(hdr, false),
-			}
-			stats.Links++
-
-		default:
-			// Character/block devices, FIFOs, sparse files, etc. are not
-			// meaningful for a web root and are skipped.
-			stats.Skipped++
+			continue
 		}
+
+		if hdr.Size < 0 {
+			return nil, stats, fmt.Errorf("archive entry %q has a negative size", name)
+		}
+		if hdr.Size > opts.MaxSize-total {
+			return nil, stats, fmt.Errorf("archive exceeds the maximum uncompressed size of %d bytes (max_size)", opts.MaxSize)
+		}
+		if hdr.Size > int64(maxInt()) {
+			return nil, stats, fmt.Errorf("archive entry %q is too large to load", name)
+		}
+		total += hdr.Size
+		data := make([]byte, int(hdr.Size))
+		if _, err := io.ReadFull(tr, data); err != nil {
+			return nil, stats, fmt.Errorf("reading archive entry %q: %w", name, err)
+		}
+		entries[name] = &rawEntry{
+			typ:     tar.TypeReg,
+			data:    data,
+			modTime: hdr.ModTime,
+			mode:    entryMode(hdr, false),
+		}
+		stats.Files++
+		stats.Bytes += hdr.Size
 	}
 
 	return entries, stats, nil
 }
 
+// entryTypeDescription describes an unsupported tar entry type for errors.
+func entryTypeDescription(flag byte) string {
+	switch flag {
+	case tar.TypeSymlink:
+		return "a symbolic link"
+	case tar.TypeLink:
+		return "a hard link"
+	case tar.TypeChar:
+		return "a character device"
+	case tar.TypeBlock:
+		return "a block device"
+	case tar.TypeFifo:
+		return "a FIFO"
+	case tar.TypeGNUSparse:
+		return "a sparse file"
+	default:
+		return fmt.Sprintf("an unsupported entry type %q", flag)
+	}
+}
+
 // sanitizeEntryName turns a tar header name into a valid fs.FS path. It
 // returns false for anything that could escape the archive root, is not a
 // valid fs path, or is impossibly long.
-// underSubdir reports whether name is the selected subdirectory itself or
-// lies below it. An empty subdir selects the whole archive.
-func underSubdir(name, subdir string) bool {
-	if subdir == "" {
-		return true
-	}
-	return name == subdir || strings.HasPrefix(name, subdir+"/")
-}
-
 func sanitizeEntryName(name string) (string, bool) {
 	if name == "" || strings.ContainsRune(name, '\x00') {
 		return "", false
@@ -296,6 +291,15 @@ func sanitizeEntryName(name string) (string, bool) {
 	return cleaned, true
 }
 
+// underSubdir reports whether name is the selected subdirectory itself or
+// lies below it. An empty subdir selects the whole archive.
+func underSubdir(name, subdir string) bool {
+	if subdir == "" {
+		return true
+	}
+	return name == subdir || strings.HasPrefix(name, subdir+"/")
+}
+
 func entryMode(hdr *tar.Header, dir bool) fs.FileMode {
 	mode := hdr.FileInfo().Mode().Perm()
 	if mode == 0 {
@@ -309,101 +313,6 @@ func entryMode(hdr *tar.Header, dir bool) fs.FileMode {
 
 func maxInt() int {
 	return int(^uint(0) >> 1)
-}
-
-// resolveLinks replaces symlink and hardlink entries with a reference to the
-// data of the file they point at. Links that are broken, escape the archive,
-// point at a directory, or form a cycle are removed with a warning.
-func resolveLinks(entries map[string]*rawEntry, stats *archiveStats, logger *zap.Logger) error {
-	paths := make([]string, 0, len(entries))
-	for p := range entries {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
-
-	for _, p := range paths {
-		e := entries[p]
-		if e.typ != tar.TypeSymlink && e.typ != tar.TypeLink {
-			continue
-		}
-
-		target, err := resolveEntry(entries, p, 0)
-		if err != nil {
-			logger.Warn("skipping link that cannot be resolved inside the archive",
-				zap.String("path", p),
-				zap.String("target", e.link),
-				zap.Error(err),
-			)
-			delete(entries, p)
-			stats.Skipped++
-			continue
-		}
-
-		e.typ = tar.TypeReg
-		e.data = target.data
-		e.mode = target.mode
-		if !target.modTime.IsZero() {
-			e.modTime = target.modTime
-		}
-		e.link = ""
-	}
-	return nil
-}
-
-func resolveEntry(entries map[string]*rawEntry, name string, depth int) (*rawEntry, error) {
-	if depth > maxLinkHops {
-		return nil, errors.New("too many levels of symbolic links")
-	}
-
-	e, ok := entries[name]
-	if !ok {
-		return nil, fs.ErrNotExist
-	}
-
-	switch e.typ {
-	case tar.TypeReg, tar.TypeRegA:
-		return e, nil
-	case tar.TypeDir:
-		return nil, errors.New("target is a directory")
-	case tar.TypeSymlink, tar.TypeLink:
-		target, ok := linkTarget(name, e)
-		if !ok {
-			return nil, errors.New("link target escapes the archive root")
-		}
-		return resolveEntry(entries, target, depth+1)
-	default:
-		return nil, errors.New("unsupported link target")
-	}
-}
-
-// linkTarget computes the archive-relative path a link points at. Symlink
-// targets are relative to the directory containing the link (absolute targets
-// are interpreted relative to the archive root, like a chroot), while hardlink
-// targets are archive-relative by definition.
-func linkTarget(from string, e *rawEntry) (string, bool) {
-	if e.typ == tar.TypeSymlink && !strings.HasPrefix(e.link, "/") {
-		return cleanRelativeTarget(path.Join(path.Dir(from), e.link))
-	}
-	return cleanRootTarget(e.link)
-}
-
-func cleanRootTarget(target string) (string, bool) {
-	cleaned := path.Clean(strings.TrimPrefix(target, "/"))
-	return validCleanTarget(cleaned)
-}
-
-func cleanRelativeTarget(target string) (string, bool) {
-	return validCleanTarget(path.Clean(target))
-}
-
-func validCleanTarget(cleaned string) (string, bool) {
-	if cleaned == "." {
-		return ".", true
-	}
-	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || !fs.ValidPath(cleaned) {
-		return "", false
-	}
-	return cleaned, true
 }
 
 // node is a single immutable file or directory in the in-memory tree.

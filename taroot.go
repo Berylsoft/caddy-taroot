@@ -5,6 +5,9 @@
 // is provisioned. Only the selected subtree is retained in memory; request
 // handling therefore never touches the host file system, which makes it
 // possible to deploy a complete static site as a single tarball.
+//
+// Only regular files and directories are accepted. Archives containing
+// symbolic links, hard links, devices or other special entries are rejected.
 package taroot
 
 import (
@@ -62,9 +65,8 @@ type TarRoot struct {
 	// still read sequentially to find the selected entries, but data for
 	// unselected entries is not retained.
 	//
-	// It must be a relative path inside the archive. Because only the selected
-	// subtree is loaded, symlinks and hardlinks that point outside Subdir are
-	// skipped.
+	// It must be a relative path inside the archive. Archives containing
+	// symlinks, hardlinks or other non-regular entries are rejected.
 	Subdir string `json:"subdir,omitempty"`
 
 	// MaxSize is the maximum total uncompressed size of the regular files
@@ -124,7 +126,7 @@ func (t *TarRoot) Provision(ctx caddy.Context) error {
 		MaxSize:  t.MaxSize,
 		MaxFiles: t.MaxFiles,
 		Subdir:   t.Subdir,
-	}, t.logger)
+	})
 	if err != nil {
 		return fmt.Errorf("loading archive: %w", err)
 	}
@@ -135,7 +137,6 @@ func (t *TarRoot) Provision(ctx caddy.Context) error {
 		zap.String("format", fsys.stats.Kind),
 		zap.Int("files", fsys.stats.Files),
 		zap.Int("directories", fsys.stats.Dirs),
-		zap.Int("links", fsys.stats.Links),
 		zap.Int("skipped_entries", fsys.stats.Skipped),
 		zap.Int("ignored_entries", fsys.stats.Ignored),
 		zap.Int64("uncompressed_bytes", fsys.stats.Bytes),

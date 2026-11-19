@@ -13,9 +13,9 @@ system — is the wwwroot.
 - Integrates with the regular `file_server`: `index`, `browse`, `hide`,
   `precompressed`, byte ranges, `ETag`, `Last-Modified` and conditional
   requests all work.
-- Skips path traversal and absolute archive names, resolves file symlinks and
-  hardlinks inside the archive, and bounds decompression with configurable
-  limits.
+- Skips path traversal and absolute archive names, rejects archives containing
+  symlinks, hardlinks or other special entries, and bounds retained memory with
+  configurable limits.
 - Optional `subdir` selects a directory inside the archive as the root and
   materializes only that subtree.
 
@@ -260,23 +260,18 @@ identical.
   duplicate paths follow tar order: the last entry wins.
 - File permissions and modification times are taken from the tar headers.
   Directories without a timestamp inherit the newest timestamp below them.
-- Files appear only once, regardless of how many entries refer to them; file
-  symlinks and hardlinks inside the archive share the target's data.
-- Character/block devices, FIFOs, sparse entries and other non-regular tar
-  entries are skipped.
+- Only regular files and directories are accepted. Symbolic links, hard links,
+  devices, FIFOs, sparse entries and other special entries are fatal
+  configuration errors.
 
 ### Safety
 
 - Names containing `..`, absolute names and NUL bytes are skipped.
-- Symlinks and hardlinks that would escape the archive root, point at a
-  directory, are broken, or form a cycle are skipped with a warning. Absolute
-  symlink targets are interpreted relative to the archive root.
+- Archives containing symbolic links or hard links are rejected. The check
+  applies to the whole archive, including entries outside `subdir`.
 - `max_size` and `max_files` bound retained memory and the number of archive
   entries. Exceeding a limit is a fatal configuration error, not a partial
   load.
-- With `subdir`, only the selected subtree is loaded. Symlinks and hardlinks
-  that resolve outside it are skipped because their target data is not
-  available.
 
 The archive is trusted input in the same sense as a document root. The limits
 protect against accidentally or maliciously oversized archives; they are not a
@@ -291,7 +286,8 @@ sandbox for untrusted content beyond the path checks above.
   through once per `filesystem` entry so unselected entries can be skipped.
 - Registering the same archive under several names reads and decompresses it
   once per registration.
-- Symlinks to directories are skipped.
+- Archives containing symlinks, hardlinks or other special entries are
+  rejected.
 - The archive is not watched for changes; reload Caddy to pick up a new file.
 - The `root` and `hide` mechanisms of `file_server` are path-based and can be
   confusing with a custom file system; prefer `hide` patterns without absolute
