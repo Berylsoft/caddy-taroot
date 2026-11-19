@@ -1,6 +1,6 @@
 # caddy-taroot
 
-**English** | [简体中文](README.zh-CN.md)
+**English** | [简体中文](README.zh.md)
 
 A [Caddy](https://caddyserver.com) file system module that serves the contents
 of a tar archive as the root of `file_server`. The archive — not the host file
