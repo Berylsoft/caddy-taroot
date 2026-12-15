@@ -6,18 +6,19 @@ A [Caddy](https://caddyserver.com) file system module that serves the contents
 of a tar archive as the root of `file_server`. The archive — not the host file
 system — is the wwwroot.
 
-- Reads exactly one file at startup and keeps the extracted site in memory.
-  The plugin never opens a host path while serving requests.
-- Detects plain tar, gzip and zstd by magic bytes; the file extension is
-  irrelevant.
+- Reads exactly one archive at startup. `mode memory` (the default) keeps the
+  selected file contents in memory; `mode disk` keeps only an index and reads
+  file bytes from an uncompressed tar on demand.
+- In memory mode, detects plain tar, gzip and zstd by magic bytes; the file
+  extension is irrelevant. Disk mode accepts only uncompressed tar.
 - Integrates with the regular `file_server`: `index`, `browse`, `hide`,
   `precompressed`, byte ranges, `ETag`, `Last-Modified` and conditional
   requests all work.
 - Skips path traversal and absolute archive names, rejects archives containing
   symlinks, hardlinks or other special entries, and bounds retained memory with
   configurable limits.
-- Optional `subdir` selects a directory inside the archive as the root and
-  materializes only that subtree.
+- Optional `subdir` selects a directory inside the archive as the root.
+  Optional `mode disk` avoids keeping file data in memory for large archives.
 
 ## Requirements
 
@@ -86,10 +87,11 @@ Use `subdir` instead of `root`:
 }
 ```
 
-With `subdir`, only entries under that directory are loaded into memory;
-everything else is skipped. gzip and zstd are streaming formats, so the archive
-is still read through to find the selected entries, but skipped payloads are not
-retained. This is what lets one archive contain several independent sites.
+With `subdir`, only entries under that directory are included; everything else
+is skipped. In memory mode their contents are loaded into memory (gzip and zstd
+are streaming formats, so the archive is still read through to find the selected
+entries, but skipped payloads are not retained). In disk mode only their offsets
+are indexed. This is what lets one archive contain several independent sites.
 
 ### Options
 
@@ -99,8 +101,9 @@ These are the module's options, written after the module name inside the
 ```caddyfile
 taroot <archive> {
     archive   <path>     # alternative to the positional argument
+    mode      <mode>     # memory (default) or disk; disk needs an uncompressed tar
     subdir    <path>     # directory inside the archive, default: root; only it is loaded
-    max_size  <size>     # max uncompressed bytes retained, default: 256MiB
+    max_size  <size>     # max uncompressed bytes retained (memory mode), default: 256MiB
     max_files <count>    # max archive entries, default: 100000
 }
 ```
@@ -114,6 +117,47 @@ taroot /srv/www.tar.zst {
     max_files 250000
 }
 ```
+
+### Disk mode for large archives
+
+The default `mode memory` keeps every selected file's contents in memory. For
+large uncompressed tar archives, use `mode disk`:
+
+```caddyfile
+{
+    filesystem big taroot /srv/big.tar {
+        mode disk
+    }
+}
+
+files.example.com {
+    fs big
+    file_server
+}
+```
+
+In disk mode the directory tree and each file's byte offset and size are kept in
+memory; the file contents are not. At startup the tar headers are scanned and
+file payloads are skipped with seeks, so the archive's data is not loaded. When
+a request opens a file, the archive is opened, checked against the file that was
+indexed, and the requested range is read from disk. `file_server`'s Range, ETag,
+Last-Modified, index, browse and precompressed features continue to work.
+
+Requirements and caveats:
+
+- Only uncompressed tar input is supported. gzip and zstd archives are rejected
+  with a configuration error; use `mode memory` or unpack the archive first.
+- `max_size` cannot be combined with `mode disk` (file data is not retained);
+  `max_files` still limits the number of archive entries processed.
+- `subdir` works, and only the selected subtree is indexed.
+- The archive must stay at the same path and remain unchanged while Caddy is
+  serving it. Each request verifies that the opened file is the same file that
+  was indexed and that its size and modification time match. If the archive is
+  replaced, modified or removed, requests fail until Caddy reloads the
+  configuration. Replace the archive and run `caddy reload --force`.
+- Each request opens the archive, so the Caddy process needs read permission to
+  it for the lifetime of the configuration.
+- The same regular-files-and-directories-only rule applies.
 
 ### JSON configuration
 
@@ -158,6 +202,9 @@ The single-site Caddyfile from [Usage](#usage) adapts to the
 }
 ```
 
+To use disk mode, add `"mode": "disk"` inside the `file_system` object and
+remove `"max_size"` (file data is not retained).
+
 ### Serving multiple sites from one or more archives
 
 Every `filesystem` option registers an independent, named file system, and
@@ -189,14 +236,16 @@ b.example.com {
 ```
 
 Only `a/` and `b/` are materialized. The payload of `c/` is never retained in
-memory because no `filesystem` entry selects it. gzip and zstd are stream
-formats, so each entry still reads through the archive to skip the data it does
-not want; splitting the archive is the way to avoid that startup I/O.
+memory because no `filesystem` entry selects it. In memory mode, gzip and zstd
+are stream formats, so each entry still reads through the archive to skip the
+data it does not want; splitting the archive is the way to avoid that startup
+I/O. In disk mode the archive must be an uncompressed tar, and unselected
+payloads are skipped by seeking.
 
 Within each site, paths are relative to the selected subdirectory: `/index.html`
 maps to `a/index.html` for `site-a`.
 
-Options such as `subdir`, `max_size` and `max_files` belong to the
+Options such as `mode`, `subdir`, `max_size` and `max_files` belong to the
 `filesystem` entry, so each site can have its own limits. Names are arbitrary
 and must be unique within the configuration.
 
@@ -239,10 +288,12 @@ name.
 ### Loading
 
 Each `filesystem` entry reads its archive once, when the configuration is
-provisioned. A log line reports the format, retained file count, uncompressed
-size, load time, and the number of skipped and ignored entries. Entries outside
-a configured `subdir` are counted as ignored. Pointing Caddy at a new archive
-requires a restart or a forced configuration reload:
+provisioned. A log line reports the mode, format, indexed/retained file count,
+uncompressed size, load time, and the number of skipped and ignored entries.
+Entries outside a configured `subdir` are counted as ignored. In disk mode
+`uncompressed_bytes` is the total size of the indexed files, not memory use.
+Pointing Caddy at a new archive requires a restart or a forced configuration
+reload:
 
 ```sh
 caddy reload --config /etc/caddy/Caddyfile --force
@@ -253,7 +304,8 @@ identical.
 
 ### Archive semantics
 
-- gzip and zstd streams are detected from their magic bytes, not the extension.
+- In memory mode, gzip and zstd streams are detected from their magic bytes,
+  not the extension; disk mode requires a plain tar archive.
 - Directory entries are optional; parent directories are created implicitly.
 - Entries whose paths conflict (for example `a` and `a/b`, where one is a file
   and the other needs a directory) are a fatal configuration error. Exact
@@ -269,9 +321,12 @@ identical.
 - Names containing `..`, absolute names and NUL bytes are skipped.
 - Archives containing symbolic links or hard links are rejected. The check
   applies to the whole archive, including entries outside `subdir`.
-- `max_size` and `max_files` bound retained memory and the number of archive
-  entries. Exceeding a limit is a fatal configuration error, not a partial
-  load.
+- In memory mode, `max_size` bounds retained content; `max_files` bounds the
+  number of archive entries in both modes. Exceeding a limit is a fatal
+  configuration error, not a partial load.
+- In disk mode, the archive is reopened per request and checked against the
+  indexed file; changing, replacing or removing it makes requests fail until
+  Caddy reloads the configuration.
 
 The archive is trusted input in the same sense as a document root. The limits
 protect against accidentally or maliciously oversized archives; they are not a
@@ -280,12 +335,16 @@ sandbox for untrusted content beyond the path checks above.
 ## Limitations
 
 - Only plain tar, gzip and zstd are supported. `.tar.bz2` and `.tar.xz` are not.
-- The selected uncompressed content is held in RAM; with `subdir`, data outside
-  it is not retained.
-- gzip and zstd are not seekable. With `subdir`, the archive is still read
-  through once per `filesystem` entry so unselected entries can be skipped.
-- Registering the same archive under several names reads and decompresses it
-  once per registration.
+- In memory mode the selected uncompressed content is held in RAM; with
+  `subdir`, data outside it is not retained.
+- In memory mode gzip and zstd are not seekable. With `subdir`, the archive is
+  still read through once per `filesystem` entry so unselected entries can be
+  skipped.
+- Disk mode supports only uncompressed tar, does not accept `max_size`, and
+  requires the archive file to remain at the same path and stay unchanged (see
+  above).
+- Registering the same archive under several names indexes it once per
+  registration.
 - Archives containing symlinks, hardlinks or other special entries are
   rejected.
 - The archive is not watched for changes; reload Caddy to pick up a new file.

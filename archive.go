@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -34,10 +35,12 @@ type loadOptions struct {
 	MaxSize  int64
 	MaxFiles int
 	Subdir   string
+	Mode     string
 }
 
 type archiveStats struct {
 	Kind    string
+	Mode    string
 	Files   int
 	Dirs    int
 	Skipped int
@@ -49,20 +52,31 @@ type archiveStats struct {
 type rawEntry struct {
 	typ     byte
 	data    []byte
+	offset  int64
+	size    int64
 	modTime time.Time
 	mode    fs.FileMode
 }
 
 // loadArchive reads filename, decompresses it if necessary, verifies and
-// indexes every entry, and returns an immutable in-memory file system.
+// indexes every entry, and returns an immutable file system index.
 func loadArchive(filename string, opts loadOptions) (*archiveFS, error) {
+	mode, err := normalizeMode(opts.Mode)
+	if err != nil {
+		return nil, err
+	}
+	opts.Mode = mode
+
 	if opts.MaxSize < 0 {
 		return nil, errors.New("max_size cannot be negative")
 	}
 	if opts.MaxFiles < 0 {
 		return nil, errors.New("max_files cannot be negative")
 	}
-	if opts.MaxSize == 0 {
+	if mode == modeDisk && opts.MaxSize > 0 {
+		return nil, fmt.Errorf("max_size cannot be used with mode %q", modeDisk)
+	}
+	if mode == modeMemory && opts.MaxSize == 0 {
 		opts.MaxSize = defaultMaxSize
 	}
 	if opts.MaxFiles == 0 {
@@ -91,10 +105,42 @@ func loadArchive(filename string, opts loadOptions) (*archiveFS, error) {
 		return nil, fmt.Errorf("%s is not a regular file", filename)
 	}
 
-	br := bufio.NewReaderSize(f, 64<<10)
-	reader, closeReader, kind, err := decompressor(br, opts.MaxSize)
-	if err != nil {
-		return nil, err
+	sourcePath := filename
+	if mode == modeDisk {
+		sourcePath, err = filepath.Abs(filename)
+		if err != nil {
+			return nil, fmt.Errorf("resolving archive path: %w", err)
+		}
+	}
+
+	var (
+		reader      io.Reader
+		closeReader func()
+		kind        string
+	)
+	if mode == modeDisk {
+		// Disk mode requires an uncompressed tar: its file payloads must be
+		// addressable at fixed offsets later.
+		magic := make([]byte, 4)
+		n, readErr := f.ReadAt(magic, 0)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, fmt.Errorf("reading archive header: %w", readErr)
+		}
+		kind = detectCompression(magic[:n])
+		if kind != "tar" {
+			return nil, fmt.Errorf("mode %q only supports uncompressed tar archives; archive looks like %s", modeDisk, kind)
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("seeking archive: %w", err)
+		}
+		reader = f
+		closeReader = func() {}
+	} else {
+		br := bufio.NewReaderSize(f, 64<<10)
+		reader, closeReader, kind, err = decompressor(br, opts.MaxSize)
+		if err != nil {
+			return nil, err
+		}
 	}
 	defer closeReader()
 
@@ -103,10 +149,25 @@ func loadArchive(filename string, opts loadOptions) (*archiveFS, error) {
 		return nil, err
 	}
 	stats.Kind = kind
+	stats.Mode = mode
+
+	if mode == modeDisk {
+		for name, e := range entries {
+			if e.typ != tar.TypeReg {
+				continue
+			}
+			if e.offset < 0 || e.size < 0 || e.offset > fileInfo.Size() || e.size > fileInfo.Size()-e.offset {
+				return nil, fmt.Errorf("archive entry %q extends beyond the archive file", name)
+			}
+		}
+	}
 
 	tree, err := buildTree(entries, fileInfo.ModTime())
 	if err != nil {
 		return nil, err
+	}
+	if mode == modeDisk {
+		tree.disk = &diskSource{path: sourcePath, info: fileInfo}
 	}
 
 	if subdir != "" {
@@ -121,25 +182,37 @@ func loadArchive(filename string, opts loadOptions) (*archiveFS, error) {
 	return tree, nil
 }
 
-// decompressor detects the compression format from the first bytes of the
-// archive. The file extension is deliberately ignored: a .tar file containing
-// a gzip stream is handled correctly, and a .tar.gz file that is not actually
-// compressed is treated as plain tar.
+// detectCompression identifies the compression format from magic bytes.
+func detectCompression(magic []byte) string {
+	switch {
+	case len(magic) >= 2 && magic[0] == 0x1f && magic[1] == 0x8b:
+		return "gzip"
+	case len(magic) >= 4 && magic[0] == 0x28 && magic[1] == 0xb5 && magic[2] == 0x2f && magic[3] == 0xfd:
+		return "zstd"
+	default:
+		return "tar"
+	}
+}
+
+// decompressor wraps br with the decompressor matching its first bytes. The
+// file extension is deliberately ignored: a .tar file containing a gzip stream
+// is handled correctly, and a .tar.gz file that is not actually compressed is
+// treated as plain tar.
 func decompressor(br *bufio.Reader, maxSize int64) (io.Reader, func(), string, error) {
 	magic, err := br.Peek(4)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, nil, "", fmt.Errorf("reading archive header: %w", err)
 	}
 
-	switch {
-	case len(magic) >= 2 && magic[0] == 0x1f && magic[1] == 0x8b:
+	switch kind := detectCompression(magic); kind {
+	case "gzip":
 		zr, err := gzip.NewReader(br)
 		if err != nil {
 			return nil, nil, "", fmt.Errorf("opening gzip stream: %w", err)
 		}
-		return zr, func() { _ = zr.Close() }, "gzip", nil
+		return zr, func() { _ = zr.Close() }, kind, nil
 
-	case len(magic) >= 4 && magic[0] == 0x28 && magic[1] == 0xb5 && magic[2] == 0x2f && magic[3] == 0xfd:
+	case "zstd":
 		// Allow a decompression window big enough for the configured limit,
 		// but not the zstd default of 64 GiB, so a hostile frame cannot make
 		// the decoder allocate an unreasonable amount of memory.
@@ -156,10 +229,10 @@ func decompressor(br *bufio.Reader, maxSize int64) (io.Reader, func(), string, e
 		if err != nil {
 			return nil, nil, "", fmt.Errorf("opening zstd stream: %w", err)
 		}
-		return zr, func() { zr.Close() }, "zstd", nil
+		return zr, func() { zr.Close() }, kind, nil
 
 	default:
-		return br, func() {}, "tar", nil
+		return br, func() {}, kind, nil
 	}
 }
 
@@ -172,6 +245,7 @@ func readTar(r io.Reader, opts loadOptions, subdir string) (map[string]*rawEntry
 	var stats archiveStats
 	var total int64
 	seen := 0
+	disk := opts.Mode == modeDisk
 
 	tr := tar.NewReader(r)
 	for {
@@ -188,6 +262,21 @@ func readTar(r io.Reader, opts loadOptions, subdir string) (map[string]*rawEntry
 			return nil, stats, fmt.Errorf("archive contains more than %d entries (max_files)", opts.MaxFiles)
 		}
 
+		var dataOffset int64
+		if disk {
+			// The underlying reader is the archive file. tar.Reader uses Seek
+			// to skip the previous entry's payload and reads one header block
+			// at a time, so this position is the first payload byte of hdr.
+			seeker, ok := r.(io.Seeker)
+			if !ok {
+				return nil, stats, errors.New("internal error: disk mode requires a seekable archive reader")
+			}
+			dataOffset, err = seeker.Seek(0, io.SeekCurrent)
+			if err != nil {
+				return nil, stats, fmt.Errorf("reading archive position: %w", err)
+			}
+		}
+
 		// Only regular files and directories are allowed. Validate this before
 		// the subdir filter so that a link anywhere in the archive rejects the
 		// whole configuration, even if it is outside the selected subtree.
@@ -199,6 +288,10 @@ func readTar(r io.Reader, opts loadOptions, subdir string) (map[string]*rawEntry
 			// allowed
 		default:
 			return nil, stats, fmt.Errorf("archive entry %q is %s; only regular files and directories are allowed", hdr.Name, entryTypeDescription(hdr.Typeflag))
+		}
+
+		if (hdr.Typeflag == tar.TypeReg || hdr.Typeflag == tar.TypeRegA) && hdr.Size < 0 {
+			return nil, stats, fmt.Errorf("archive entry %q has a negative size", hdr.Name)
 		}
 
 		name, ok := sanitizeEntryName(hdr.Name)
@@ -220,9 +313,19 @@ func readTar(r io.Reader, opts loadOptions, subdir string) (map[string]*rawEntry
 			continue
 		}
 
-		if hdr.Size < 0 {
-			return nil, stats, fmt.Errorf("archive entry %q has a negative size", name)
+		if disk {
+			entries[name] = &rawEntry{
+				typ:     tar.TypeReg,
+				offset:  dataOffset,
+				size:    hdr.Size,
+				modTime: hdr.ModTime,
+				mode:    entryMode(hdr, false),
+			}
+			stats.Files++
+			stats.Bytes += hdr.Size
+			continue
 		}
+
 		if hdr.Size > opts.MaxSize-total {
 			return nil, stats, fmt.Errorf("archive exceeds the maximum uncompressed size of %d bytes (max_size)", opts.MaxSize)
 		}
@@ -237,6 +340,7 @@ func readTar(r io.Reader, opts loadOptions, subdir string) (map[string]*rawEntry
 		entries[name] = &rawEntry{
 			typ:     tar.TypeReg,
 			data:    data,
+			size:    hdr.Size,
 			modTime: hdr.ModTime,
 			mode:    entryMode(hdr, false),
 		}
@@ -320,6 +424,8 @@ type node struct {
 	name    string
 	dir     bool
 	data    []byte
+	offset  int64
+	size    int64
 	modTime time.Time
 	mode    fs.FileMode
 	entries []*node
@@ -372,6 +478,8 @@ func buildTree(entries map[string]*rawEntry, fallbackModTime time.Time) (*archiv
 		} else {
 			n.dir = false
 			n.data = e.data
+			n.offset = e.offset
+			n.size = e.size
 			n.mode = e.mode
 			n.modTime = e.modTime
 		}
@@ -428,7 +536,7 @@ func (n *node) freeze() {
 	}
 	n.fi = &fileInfo{
 		name:    n.name,
-		size:    int64(len(n.data)),
+		size:    n.size,
 		mode:    mode,
 		modTime: n.modTime,
 		dir:     n.dir,
@@ -445,6 +553,7 @@ func (n *node) freeze() {
 type archiveFS struct {
 	nodes map[string]*node
 	stats archiveStats
+	disk  *diskSource
 }
 
 // countDirs reports the number of directories in the tree, excluding the root.
@@ -492,6 +601,8 @@ func (a *archiveFS) subtree(subdir string) (*archiveFS, error) {
 			name:    name,
 			dir:     src.dir,
 			data:    src.data,
+			offset:  src.offset,
+			size:    src.size,
 			modTime: src.modTime,
 			mode:    src.mode,
 		}
@@ -510,7 +621,7 @@ func (a *archiveFS) subtree(subdir string) (*archiveFS, error) {
 	}
 	clone(".", root)
 
-	return &archiveFS{nodes: nodes, stats: a.stats}, nil
+	return &archiveFS{nodes: nodes, stats: a.stats, disk: a.disk}, nil
 }
 
 // normalizeSubdir validates and cleans a configured archive subdirectory.

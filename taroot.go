@@ -2,9 +2,11 @@
 // that serves the contents of a tar archive as the root of a file server.
 //
 // The archive is read once per file-system entry when the Caddy configuration
-// is provisioned. Only the selected subtree is retained in memory; request
-// handling therefore never touches the host file system, which makes it
-// possible to deploy a complete static site as a single tarball.
+// is provisioned. In the default memory mode the selected subtree is retained
+// in memory. In disk mode only an index (paths, offsets and sizes) is kept in
+// memory and file contents are read from the archive on demand. The default
+// mode supports plain tar, gzip and zstd; disk mode requires an uncompressed
+// tar archive.
 //
 // Only regular files and directories are accepted. Archives containing
 // symbolic links, hard links, devices or other special entries are rejected.
@@ -28,11 +30,14 @@ func init() {
 	caddy.RegisterModule(TarRoot{})
 }
 
-// TarRoot is a read-only file system backed by a tar archive held in memory.
+// TarRoot is a read-only file system backed by a tar archive.
 //
 // It reads one archive file at startup, indexes its entries, and exposes the
-// result as an fs.FS. gzip and zstd compression are detected automatically from
-// the archive's magic bytes; the file extension is not consulted.
+// result as an fs.FS. In memory mode (the default), gzip and zstd compression
+// are detected automatically from the archive's magic bytes and the selected
+// file contents are held in memory. In disk mode, only the index is held in
+// memory and file bytes are read from the uncompressed archive on each request.
+// The file extension is not consulted in either mode.
 //
 // The module is meant to be used with the file_server handler:
 //
@@ -46,24 +51,42 @@ func init() {
 //	}
 //
 // Because the file system is rooted at the archive, file_server must not be
-// given an absolute root. Requests are resolved purely against the in-memory
-// index and are never passed to the operating system.
+// given an absolute root. Request paths are resolved purely against the index
+// and are never passed to the operating system; in disk mode the archive file
+// itself is opened to serve file contents.
 type TarRoot struct {
 	// Archive is the path to the tar archive. Relative paths are interpreted
 	// relative to Caddy's working directory, as usual. Required.
 	//
-	// The format (plain tar, gzip or zstd) is detected from the file contents.
+	// In memory mode the format (plain tar, gzip or zstd) is detected from the
+	// file contents; disk mode requires an uncompressed tar archive.
 	Archive string `json:"archive,omitempty"`
+
+	// Mode selects how file contents are served.
+	//
+	//   - "memory" (default): selected file contents are loaded into memory.
+	//     Plain tar, gzip and zstd archives are supported.
+	//   - "disk": only the directory index and file offsets are kept in memory.
+	//     File bytes are read from the archive file on demand. This mode
+	//     requires an uncompressed tar archive and cannot be combined with
+	//     max_size. The archive must remain at the same path and unchanged
+	//     while it is being served; otherwise requests fail until Caddy reloads
+	//     the configuration.
+	//
+	// Default: "memory"
+	Mode string `json:"mode,omitempty"`
 
 	// Subdir is an optional directory inside the archive to use as the root
 	// of the file system. This is useful for archives that contain a single
 	// top-level directory, such as those produced by GitHub, or one archive
 	// that contains several independent sites.
 	//
-	// Only entries inside Subdir are materialized in memory; entries outside
-	// it are skipped. gzip and zstd are stream formats, so the archive is
-	// still read sequentially to find the selected entries, but data for
-	// unselected entries is not retained.
+	// Only entries inside Subdir are included in the file system; entries
+	// outside it are skipped. In memory mode their contents are materialized
+	// in memory; in disk mode only their offsets are indexed. In memory mode,
+	// gzip and zstd are stream formats, so the archive is still read
+	// sequentially to find the selected entries, but data for unselected
+	// entries is not retained. In disk mode payloads are skipped with seeks.
 	//
 	// It must be a relative path inside the archive. Archives containing
 	// symlinks, hardlinks or other non-regular entries are rejected.
@@ -74,12 +97,15 @@ type TarRoot struct {
 	// counted because they are not materialized. Retained data larger than
 	// this is rejected while loading. It guards against decompression bombs.
 	//
+	// MaxSize is used only in memory mode and cannot be combined with mode
+	// "disk".
+	//
 	// Default: 268435456 (256 MiB)
 	MaxSize int64 `json:"max_size,omitempty"`
 
-	// MaxFiles is the maximum number of archive entries (files, directories
-	// and links) that will be processed. It guards against archives with an
-	// excessive number of entries.
+	// MaxFiles is the maximum number of archive entries that will be
+	// processed. It guards against archives with an excessive number of
+	// entries in both modes.
 	//
 	// Default: 100000
 	MaxFiles int `json:"max_files,omitempty"`
@@ -107,6 +133,13 @@ func (t *TarRoot) Validate() error {
 	if t.MaxFiles < 0 {
 		return errors.New("max_files cannot be negative")
 	}
+	mode, err := normalizeMode(t.Mode)
+	if err != nil {
+		return err
+	}
+	if mode == modeDisk && t.MaxSize > 0 {
+		return errors.New("max_size cannot be used with mode \"disk\"")
+	}
 	if _, err := normalizeSubdir(t.Subdir); err != nil {
 		return err
 	}
@@ -126,6 +159,7 @@ func (t *TarRoot) Provision(ctx caddy.Context) error {
 		MaxSize:  t.MaxSize,
 		MaxFiles: t.MaxFiles,
 		Subdir:   t.Subdir,
+		Mode:     t.Mode,
 	})
 	if err != nil {
 		return fmt.Errorf("loading archive: %w", err)
@@ -134,6 +168,7 @@ func (t *TarRoot) Provision(ctx caddy.Context) error {
 
 	t.logger.Info("loaded tar archive",
 		zap.String("archive", t.Archive),
+		zap.String("mode", fsys.stats.Mode),
 		zap.String("format", fsys.stats.Kind),
 		zap.Int("files", fsys.stats.Files),
 		zap.Int("directories", fsys.stats.Dirs),
@@ -174,6 +209,7 @@ func (t *TarRoot) ReadDir(name string) ([]fs.DirEntry, error) {
 //
 //	taroot <archive> {
 //	    archive   <path>
+//	    mode      <memory|disk>
 //	    subdir    <path>
 //	    max_size  <size>
 //	    max_files <count>
@@ -199,6 +235,12 @@ func (t *TarRoot) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 			t.Archive = d.Val()
+
+		case "mode":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			t.Mode = d.Val()
 
 		case "subdir":
 			if !d.NextArg() {
@@ -238,7 +280,27 @@ func (t *TarRoot) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	if strings.TrimSpace(t.Archive) == "" {
 		return d.Err("archive path is required")
 	}
+	if err := t.Validate(); err != nil {
+		return d.Err(err.Error())
+	}
 	return nil
+}
+
+const (
+	modeMemory = "memory"
+	modeDisk   = "disk"
+)
+
+// normalizeMode canonicalizes a configured mode. An empty mode selects memory.
+func normalizeMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", modeMemory:
+		return modeMemory, nil
+	case modeDisk:
+		return modeDisk, nil
+	default:
+		return "", fmt.Errorf("invalid mode %q: must be %q or %q", mode, modeMemory, modeDisk)
+	}
 }
 
 var errNotLoaded = errors.New("archive is not loaded")

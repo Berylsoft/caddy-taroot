@@ -151,6 +151,9 @@ func TestBasicFileSystem(t *testing.T) {
 		{name: "./dotted/file.txt", body: "dotted"},
 	}
 	fsys := loadTestFS(t, entries, "plain", loadOptions{})
+	if fsys.stats.Mode != modeMemory {
+		t.Fatalf("mode = %q, want %q", fsys.stats.Mode, modeMemory)
+	}
 
 	root, err := fs.Stat(fsys, ".")
 	if err != nil {
@@ -254,6 +257,266 @@ func TestCompressionDetection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDiskModeServesFromArchive(t *testing.T) {
+	entries := []testEntry{
+		{name: "index.html", body: "hello disk mode"},
+		{name: "dir/data.bin", body: "0123456789"},
+		{name: "empty.txt"},
+	}
+	tarPath := writeArchive(t, buildTar(t, entries), "plain")
+	fsys, err := loadArchive(tarPath, loadOptions{Mode: modeDisk})
+	if err != nil {
+		t.Fatalf("loading disk mode archive: %v", err)
+	}
+	if fsys.disk == nil {
+		t.Fatal("disk source was not set")
+	}
+	if fsys.stats.Mode != modeDisk {
+		t.Fatalf("mode = %q, want %q", fsys.stats.Mode, modeDisk)
+	}
+	if fsys.stats.Kind != "tar" {
+		t.Fatalf("kind = %q, want tar", fsys.stats.Kind)
+	}
+	if want := int64(len("hello disk mode") + len("0123456789")); fsys.stats.Bytes != want {
+		t.Fatalf("indexed bytes = %d, want %d", fsys.stats.Bytes, want)
+	}
+	for _, name := range []string{"index.html", "dir/data.bin", "empty.txt"} {
+		if fsys.nodes[name].data != nil {
+			t.Fatalf("%s content was retained in memory", name)
+		}
+	}
+
+	if got := readFile(t, fsys, "index.html"); got != "hello disk mode" {
+		t.Fatalf("index.html = %q", got)
+	}
+	if got := readFile(t, fsys, "dir/data.bin"); got != "0123456789" {
+		t.Fatalf("dir/data.bin = %q", got)
+	}
+	if got := readFile(t, fsys, "empty.txt"); got != "" {
+		t.Fatalf("empty.txt = %q", got)
+	}
+
+	info, err := fs.Stat(fsys, "dir/data.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 10 {
+		t.Fatalf("size = %d, want 10", info.Size())
+	}
+
+	f, err := fsys.Open("dir/data.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, ok := f.(*diskFile); !ok {
+		t.Fatalf("opened %T, want *diskFile", f)
+	}
+	seeker, ok := f.(io.Seeker)
+	if !ok {
+		t.Fatal("disk file does not implement io.Seeker")
+	}
+	if _, err := seeker.Seek(4, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	rest, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rest) != "456789" {
+		t.Fatalf("after seek: %q", rest)
+	}
+}
+
+func TestDiskModeRejectsCompressedArchives(t *testing.T) {
+	for _, compression := range []string{"gzip", "zstd"} {
+		t.Run(compression, func(t *testing.T) {
+			tarPath := writeArchive(t, buildTar(t, []testEntry{{name: "index.html", body: "x"}}), compression)
+			_, err := loadArchive(tarPath, loadOptions{Mode: modeDisk})
+			if err == nil {
+				t.Fatal("compressed archive should be rejected in disk mode")
+			}
+			if !strings.Contains(err.Error(), "uncompressed tar") {
+				t.Fatalf("error %q does not explain the compression requirement", err)
+			}
+		})
+	}
+}
+
+func TestInvalidMode(t *testing.T) {
+	tarPath := writeArchive(t, buildTar(t, []testEntry{{name: "index.html", body: "x"}}), "plain")
+	if _, err := loadArchive(tarPath, loadOptions{Mode: "bogus"}); err == nil || !strings.Contains(err.Error(), "invalid mode") {
+		t.Fatalf("expected invalid mode error, got %v", err)
+	}
+}
+
+func TestDiskModeRejectsMaxSize(t *testing.T) {
+	tarPath := writeArchive(t, buildTar(t, []testEntry{{name: "index.html", body: "x"}}), "plain")
+	_, err := loadArchive(tarPath, loadOptions{Mode: modeDisk, MaxSize: 1})
+	if err == nil || !strings.Contains(err.Error(), "max_size") {
+		t.Fatalf("expected max_size to be rejected, got %v", err)
+	}
+}
+
+func TestDiskModeSubdir(t *testing.T) {
+	entries := []testEntry{
+		{name: "a/index.html", body: "site a"},
+		{name: "a/assets/app.js", body: "js"},
+		{name: "b/index.html", body: "site b"},
+		{name: "c/index.html", body: "site c"},
+	}
+	tarPath := writeArchive(t, buildTar(t, entries), "plain")
+	fsys, err := loadArchive(tarPath, loadOptions{Mode: modeDisk, Subdir: "a"})
+	if err != nil {
+		t.Fatalf("loading disk mode subdir: %v", err)
+	}
+	if want := int64(len("site a") + len("js")); fsys.stats.Bytes != want {
+		t.Fatalf("indexed bytes = %d, want %d", fsys.stats.Bytes, want)
+	}
+	if fsys.stats.Ignored != 2 {
+		t.Fatalf("ignored entries = %d, want 2", fsys.stats.Ignored)
+	}
+	if got := readFile(t, fsys, "index.html"); got != "site a" {
+		t.Fatalf("index.html = %q", got)
+	}
+	if got := readFile(t, fsys, "assets/app.js"); got != "js" {
+		t.Fatalf("assets/app.js = %q", got)
+	}
+	for _, name := range []string{"b/index.html", "c/index.html"} {
+		if _, err := fs.Stat(fsys, name); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s should not be visible, got %v", name, err)
+		}
+	}
+}
+
+func TestDiskModeArchiveChanged(t *testing.T) {
+	newFS := func(t *testing.T) (*archiveFS, string) {
+		t.Helper()
+		p := writeArchive(t, buildTar(t, []testEntry{{name: "index.html", body: "original"}}), "plain")
+		fsys, err := loadArchive(p, loadOptions{Mode: modeDisk})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fsys, p
+	}
+
+	t.Run("modified", func(t *testing.T) {
+		fsys, p := newFS(t)
+		if err := os.WriteFile(p, []byte("changed and no longer a tar archive"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fsys.Open("index.html"); err == nil {
+			t.Fatal("expected an error after modifying the archive")
+		} else if !errors.Is(err, errArchiveChanged) {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("removed", func(t *testing.T) {
+		fsys, p := newFS(t)
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fsys.Open("index.html"); err == nil {
+			t.Fatal("expected an error after removing the archive")
+		}
+	})
+
+	t.Run("replaced", func(t *testing.T) {
+		fsys, p := newFS(t)
+		replacement := writeArchive(t, buildTar(t, []testEntry{{name: "index.html", body: "replacement"}}), "plain")
+		if err := os.Rename(replacement, p); err != nil {
+			t.Skipf("cannot replace archive by rename: %v", err)
+		}
+		if _, err := fsys.Open("index.html"); err == nil {
+			t.Fatal("expected an error after replacing the archive")
+		} else if !errors.Is(err, errArchiveChanged) {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+func TestDiskModeRejectsTruncatedArchive(t *testing.T) {
+	entries := []testEntry{
+		{name: "first.txt", body: "first"},
+		{name: "second.bin", body: string(bytes.Repeat([]byte("x"), 4096))},
+	}
+	tarPath := writeArchive(t, buildTar(t, entries), "plain")
+	info, err := os.Stat(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(tarPath, info.Size()-1200); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadArchive(tarPath, loadOptions{Mode: modeDisk}); err == nil {
+		t.Fatal("truncated archive should be rejected")
+	}
+}
+
+func TestDiskModePAXOffsets(t *testing.T) {
+	longName := strings.Repeat("dir/", 40) + "long.txt"
+	entries := []testEntry{
+		{name: longName, body: "long content"},
+		{name: "after.txt", body: "after"},
+	}
+	tarPath := writeArchive(t, buildTar(t, entries), "plain")
+	fsys, err := loadArchive(tarPath, loadOptions{Mode: modeDisk})
+	if err != nil {
+		t.Fatalf("loading disk mode PAX archive: %v", err)
+	}
+	if got := readFile(t, fsys, longName); got != "long content" {
+		t.Fatalf("long-name file = %q", got)
+	}
+	if got := readFile(t, fsys, "after.txt"); got != "after" {
+		t.Fatalf("after.txt = %q", got)
+	}
+}
+
+func TestDiskModeConcurrentAccess(t *testing.T) {
+	entries := []testEntry{
+		{name: "a.txt", body: "a"},
+		{name: "b.txt", body: "b"},
+	}
+	tarPath := writeArchive(t, buildTar(t, entries), "plain")
+	fsys, err := loadArchive(tarPath, loadOptions{Mode: modeDisk})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				for _, name := range []string{"a.txt", "b.txt"} {
+					f, err := fsys.Open(name)
+					if err != nil {
+						t.Errorf("open %s: %v", name, err)
+						return
+					}
+					b, err := io.ReadAll(f)
+					_ = f.Close()
+					if err != nil {
+						t.Errorf("read %s: %v", name, err)
+						return
+					}
+					want := "a"
+					if name == "b.txt" {
+						want = "b"
+					}
+					if string(b) != want {
+						t.Errorf("%s = %q, want %q", name, b, want)
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestUnsafePathsAreSkipped(t *testing.T) {
@@ -613,12 +876,29 @@ func TestPAXGlobalHeaderAllowed(t *testing.T) {
 	}
 
 	tarPath := writeArchive(t, buf.Bytes(), "plain")
-	fsys, err := loadArchive(tarPath, loadOptions{})
-	if err != nil {
-		t.Fatalf("PAX global metadata should not reject the archive: %v", err)
+	for _, mode := range []string{"", modeDisk} {
+		fsys, err := loadArchive(tarPath, loadOptions{Mode: mode})
+		if err != nil {
+			t.Fatalf("PAX global metadata should not reject mode %q: %v", mode, err)
+		}
+		if got := readFile(t, fsys, "index.html"); got != "ok" {
+			t.Fatalf("mode %q: index.html = %q", mode, got)
+		}
 	}
-	if got := readFile(t, fsys, "index.html"); got != "ok" {
-		t.Fatalf("index.html = %q", got)
+}
+
+func TestDiskModeEmptyArchive(t *testing.T) {
+	tarPath := writeArchive(t, buildTar(t, nil), "plain")
+	fsys, err := loadArchive(tarPath, loadOptions{Mode: modeDisk})
+	if err != nil {
+		t.Fatalf("loading empty disk mode archive: %v", err)
+	}
+	rootEntries, err := fs.ReadDir(fsys, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rootEntries) != 0 {
+		t.Fatalf("root entries = %v", rootEntries)
 	}
 }
 
@@ -723,6 +1003,14 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 		t.Fatalf("block archive = %q", block.Archive)
 	}
 
+	var disk TarRoot
+	if err := disk.UnmarshalCaddyfile(caddyfile.NewTestDispenser("taroot /tmp/a.tar {\n\tmode disk\n}")); err != nil {
+		t.Fatal(err)
+	}
+	if disk.Mode != "disk" {
+		t.Fatalf("mode = %q, want disk", disk.Mode)
+	}
+
 	for _, input := range []string{
 		"taroot",
 		"taroot {\n\tmax_size 1MiB\n}",
@@ -730,6 +1018,8 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 		"taroot /a.tar {\n\tnope\n}",
 		"taroot /a.tar {\n\tmax_files 0\n}",
 		"taroot /a.tar {\n\tmax_size nope\n}",
+		"taroot /a.tar {\n\tmode nope\n}",
+		"taroot /a.tar {\n\tmode disk\n\tmax_size 1MiB\n}",
 	} {
 		var tr TarRoot
 		if err := tr.UnmarshalCaddyfile(caddyfile.NewTestDispenser(input)); err == nil {

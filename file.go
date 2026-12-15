@@ -106,6 +106,9 @@ func (a *archiveFS) Open(name string) (fs.File, error) {
 	if n.dir {
 		return &dirFile{fi: n.fi, entries: n.dirents}, nil
 	}
+	if a.disk != nil {
+		return a.disk.open(n)
+	}
 	return &archiveFile{fi: n.fi, r: bytes.NewReader(n.data)}, nil
 }
 
