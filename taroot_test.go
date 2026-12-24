@@ -26,6 +26,11 @@ type testEntry struct {
 	typ     byte
 	link    string
 	mode    int64
+	modeSet bool
+	uid     int
+	gid     int
+	uname   string
+	gname   string
 	modTime time.Time
 }
 
@@ -44,7 +49,7 @@ func buildTar(t *testing.T, entries []testEntry) []byte {
 			size = 0
 		}
 		mode := e.mode
-		if mode == 0 {
+		if !e.modeSet && mode == 0 {
 			if typ == tar.TypeDir {
 				mode = 0o755
 			} else {
@@ -59,6 +64,10 @@ func buildTar(t *testing.T, entries []testEntry) []byte {
 			Name:     e.name,
 			Typeflag: typ,
 			Mode:     mode,
+			Uid:      e.uid,
+			Gid:      e.gid,
+			Uname:    e.uname,
+			Gname:    e.gname,
 			Size:     size,
 			ModTime:  modTime,
 			Linkname: e.link,
@@ -717,6 +726,72 @@ func TestModes(t *testing.T) {
 	}
 	if !dirInfo.IsDir() || dirInfo.Mode().Perm() != 0o750 {
 		t.Fatalf("dir mode = %v, isDir = %v", dirInfo.Mode(), dirInfo.IsDir())
+	}
+}
+
+func TestPermissionsAndOwnership(t *testing.T) {
+	entries := []testEntry{
+		{
+			name:  "private.txt",
+			body:  "private but served",
+			mode:  0o600,
+			uid:   1234,
+			gid:   5678,
+			uname: "alice",
+			gname: "staff",
+		},
+		{name: "zero-mode.txt", body: "zero mode", modeSet: true},
+		{name: "setuid.sh", body: "#!/bin/sh", mode: 0o4755},
+	}
+	tarPath := writeArchive(t, buildTar(t, entries), "plain")
+
+	for _, mode := range []string{"", modeDisk} {
+		name := "memory"
+		if mode == modeDisk {
+			name = "disk"
+		}
+		t.Run(name, func(t *testing.T) {
+			fsys, err := loadArchive(tarPath, loadOptions{Mode: mode})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			info, err := fs.Stat(fsys, "private.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("private.txt mode = %v, want 0600", info.Mode())
+			}
+			if info.Sys() != nil {
+				t.Fatalf("Sys() = %#v, want nil (ownership must not be exposed)", info.Sys())
+			}
+			if got := readFile(t, fsys, "private.txt"); got != "private but served" {
+				t.Fatalf("private.txt = %q; file modes must not restrict serving", got)
+			}
+
+			zero, err := fs.Stat(fsys, "zero-mode.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if zero.Mode().Perm() != 0o644 {
+				t.Fatalf("zero-mode.txt mode = %v, want 0644 fallback", zero.Mode())
+			}
+			if got := readFile(t, fsys, "zero-mode.txt"); got != "zero mode" {
+				t.Fatalf("zero-mode.txt = %q", got)
+			}
+
+			setuid, err := fs.Stat(fsys, "setuid.sh")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if setuid.Mode().Perm() != 0o755 {
+				t.Fatalf("setuid.sh mode = %v, want 0755 (special bits stripped)", setuid.Mode())
+			}
+			if got := readFile(t, fsys, "setuid.sh"); got != "#!/bin/sh" {
+				t.Fatalf("setuid.sh = %q", got)
+			}
+		})
 	}
 }
 

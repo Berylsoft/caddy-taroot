@@ -24,7 +24,9 @@ func (fi *fileInfo) Size() int64        { return fi.size }
 func (fi *fileInfo) Mode() fs.FileMode  { return fi.mode }
 func (fi *fileInfo) ModTime() time.Time { return fi.modTime }
 func (fi *fileInfo) IsDir() bool        { return fi.dir }
-func (fi *fileInfo) Sys() any           { return nil }
+
+// Sys returns nil: ownership metadata from the tar header is not exposed.
+func (fi *fileInfo) Sys() any { return nil }
 
 // dirEntry implements fs.DirEntry.
 type dirEntry struct {

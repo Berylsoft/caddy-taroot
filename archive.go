@@ -404,6 +404,10 @@ func underSubdir(name, subdir string) bool {
 	return name == subdir || strings.HasPrefix(name, subdir+"/")
 }
 
+// entryMode reads only the permission bits from the tar header and returns
+// them as fs.FileMode. Ownership fields (UID/GID, user and group names) are
+// intentionally not read. A zero mode falls back to 0644 for files and 0755
+// for directories.
 func entryMode(hdr *tar.Header, dir bool) fs.FileMode {
 	mode := hdr.FileInfo().Mode().Perm()
 	if mode == 0 {

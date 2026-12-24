@@ -310,11 +310,32 @@ identical.
 - Entries whose paths conflict (for example `a` and `a/b`, where one is a file
   and the other needs a directory) are a fatal configuration error. Exact
   duplicate paths follow tar order: the last entry wins.
-- File permissions and modification times are taken from the tar headers.
-  Directories without a timestamp inherit the newest timestamp below them.
+- Permission bits and modification times are read from the tar headers.
+  Ownership fields (UID/GID, user and group names) are ignored. Directories
+  without a timestamp inherit the newest timestamp below them.
 - Only regular files and directories are accepted. Symbolic links, hard links,
   devices, FIFOs, sparse entries and other special entries are fatal
   configuration errors.
+
+### Permissions and ownership
+
+The module reads the tar header's permission bits and exposes the `rwx` bits
+through `fs.FileInfo.Mode()`. Only `mode.Perm()` is retained: setuid, setgid and
+sticky bits are discarded. If a header's mode is 0 (including an explicit
+`0000`), files default to `0644` and directories to `0755`.
+
+Ownership information is not used. Go's tar reader fills the header's `Uid`,
+`Gid`, `Uname` and `Gname` fields when they are present (including from PAX
+records), but this module never reads, stores or exposes them; `FileInfo.Sys()`
+returns nil.
+
+Permission bits are metadata, not access control. Opening a file does not check
+its tar mode, and Caddy's `file_server` does not enforce it, so a file stored
+with mode `0600` or `0000` is served normally. Directory listings may display
+the mode. Nothing is extracted to disk, and no `chmod` or `chown` is performed.
+To restrict access, use Caddy authentication, `hide`, request matchers or another
+handler. In disk mode the only OS permission that matters is the Caddy process's
+permission to read the archive file itself and traverse its parent directories.
 
 ### Safety
 
@@ -327,6 +348,8 @@ identical.
 - In disk mode, the archive is reopened per request and checked against the
   indexed file; changing, replacing or removing it makes requests fail until
   Caddy reloads the configuration.
+- Tar permission bits and ownership are metadata only and never restrict
+  access; see [Permissions and ownership](#permissions-and-ownership).
 
 The archive is trusted input in the same sense as a document root. The limits
 protect against accidentally or maliciously oversized archives; they are not a
